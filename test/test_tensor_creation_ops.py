@@ -5043,6 +5043,156 @@ class TestAsArrayCpuOnly(_TestAsArrayBase):
         self.assertEqual(tensor.item(), zerodim_arr.item())
         self.assertEqual(tensor.dtype, torch.int32)
 
+    @skipIfTorchDynamo("Storage subclasses are not traceable by dynamo")
+    def test_storage_slice_aliasing_and_no_element_read(self, device):
+        class NoIndexStorage(torch.UntypedStorage):
+            def __getitem__(self, idx):
+                if isinstance(idx, slice):
+                    return super().__getitem__(idx)
+                raise AssertionError(
+                    f"Unexpected element index {idx} on storage during tensor creation"
+                )
+
+        class NoIndexTypedStorage(torch.TypedStorage):
+            def __new__(cls, *args, **kwargs):
+                return object.__new__(cls)
+
+            def __getitem__(self, idx):
+                raise AssertionError(
+                    f"Unexpected element index {idx} on TypedStorage during tensor creation"
+                )
+
+        raw = list(range(10, 170, 10))
+        storage = NoIndexStorage(raw)
+        non_empty_slice = storage[4:12]
+        empty_slice = storage[4:4]
+
+        t = torch.asarray(non_empty_slice, dtype=torch.uint8, device=device)
+        self.assertEqual(t.dtype, torch.uint8)
+        self.assertEqual(t.shape, (8,))
+        self.assertEqual(t.data_ptr(), non_empty_slice.data_ptr())
+        self.assertEqual(t.untyped_storage()._cdata, non_empty_slice._cdata)
+        self.assertEqual(t.tolist(), raw[4:12])
+
+        t_empty = torch.asarray(empty_slice, dtype=torch.uint8, device=device)
+        self.assertEqual(t_empty.dtype, torch.uint8)
+        self.assertEqual(t_empty.shape, (0,))
+        self.assertEqual(t_empty.untyped_storage().data_ptr(), empty_slice.data_ptr())
+        self.assertEqual(t_empty.untyped_storage()._cdata, empty_slice._cdata)
+
+        # Without an explicit dtype, scalar type inference must still avoid indexing.
+        t_inferred = torch.asarray(non_empty_slice, device=device)
+        self.assertEqual(t_inferred.dtype, torch.int64)
+        self.assertEqual(t_inferred.shape, (1,))
+        self.assertEqual(t_inferred.data_ptr(), non_empty_slice.data_ptr())
+
+        t_empty_inferred = torch.asarray(empty_slice, device=device)
+        self.assertEqual(t_empty_inferred.dtype, torch.get_default_dtype())
+        self.assertEqual(t_empty_inferred.shape, (0,))
+
+        t_tensor = torch.tensor(non_empty_slice, dtype=torch.uint8, device=device)
+        self.assertEqual(t_tensor.shape, (8,))
+        self.assertEqual(t_tensor.data_ptr(), non_empty_slice.data_ptr())
+
+        t_tensor_inferred = torch.tensor(non_empty_slice, device=device)
+        self.assertEqual(t_tensor_inferred.dtype, torch.int64)
+        self.assertEqual(t_tensor_inferred.shape, (1,))
+
+        typed_storage = NoIndexTypedStorage(
+            wrap_storage=non_empty_slice, dtype=torch.float32, _internal=True
+        )
+        with set_default_dtype(torch.float32), warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            t_typed = torch.asarray(typed_storage, dtype=torch.float32, device=device)
+            self.assertEqual(t_typed.dtype, torch.float32)
+            self.assertEqual(t_typed.shape, (2,))
+            self.assertEqual(t_typed.data_ptr(), non_empty_slice.data_ptr())
+
+            t_typed_inferred = torch.asarray(typed_storage, device=device)
+            self.assertEqual(t_typed_inferred.dtype, torch.float32)
+            self.assertEqual(t_typed_inferred.shape, (2,))
+            self.assertEqual(t_typed_inferred.data_ptr(), non_empty_slice.data_ptr())
+
+        meta_storage = torch.UntypedStorage(16, device="meta")
+        t_meta = torch.asarray(meta_storage, dtype=torch.uint8, device="meta")
+        self.assertEqual(t_meta.device.type, "meta")
+        self.assertEqual(t_meta.dtype, torch.uint8)
+        self.assertEqual(t_meta.shape, (16,))
+
+        t_meta_inferred = torch.asarray(meta_storage, device="meta")
+        self.assertEqual(t_meta_inferred.device.type, "meta")
+        self.assertEqual(t_meta_inferred.dtype, torch.int64)
+        self.assertEqual(t_meta_inferred.shape, (2,))
+
+    @unittest.skipIf(IS_WINDOWS, "NamedTemporaryFile on windows")
+    @skipIfTorchDynamo("UntypedStorage.from_file and ctypes mincore are not traceable by dynamo")
+    def test_asarray_mmap_storage_slice_no_fault(self, device):
+        import ctypes
+        import mmap
+        import os
+
+        page_size = mmap.PAGESIZE
+        file_size = 4 * page_size
+        payload = bytes(i % 251 for i in range(file_size))
+
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+
+            check_mincore = sys.platform.startswith("linux") and hasattr(
+                os, "posix_fadvise"
+            )
+            if check_mincore:
+                os.posix_fadvise(f.fileno(), 0, file_size, os.POSIX_FADV_DONTNEED)
+
+            storage = torch.UntypedStorage.from_file(
+                f.name, shared=False, nbytes=file_size
+            )
+            storage_slice = storage[page_size : 3 * page_size]
+            empty_slice = storage[page_size:page_size]
+
+            libc = None
+            was_cold = False
+            if check_mincore:
+                libc = ctypes.CDLL(None)
+                libc.mincore.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_ubyte),
+                ]
+                libc.mincore.restype = ctypes.c_int
+                vec_before = (ctypes.c_ubyte * 1)()
+                self.assertEqual(
+                    libc.mincore(storage_slice.data_ptr(), page_size, vec_before), 0
+                )
+                was_cold = (vec_before[0] & 1) == 0
+
+            t = torch.asarray(storage_slice, dtype=torch.uint8, device=device)
+            t_inferred = torch.asarray(storage_slice, device=device)
+            t_empty = torch.asarray(empty_slice, dtype=torch.uint8, device=device)
+
+            if was_cold:
+                vec_after = (ctypes.c_ubyte * 1)()
+                self.assertEqual(
+                    libc.mincore(storage_slice.data_ptr(), page_size, vec_after), 0
+                )
+                self.assertEqual(vec_after[0] & 1, 0)
+
+            self.assertEqual(t.dtype, torch.uint8)
+            self.assertEqual(t.shape, (2 * page_size,))
+            self.assertEqual(t.data_ptr(), storage_slice.data_ptr())
+            self.assertEqual(t_inferred.dtype, torch.int64)
+            self.assertEqual(t_inferred.shape, ((2 * page_size) // 8,))
+            self.assertEqual(t_inferred.data_ptr(), storage_slice.data_ptr())
+            self.assertEqual(t_empty.dtype, torch.uint8)
+            self.assertEqual(t_empty.shape, (0,))
+            self.assertEqual(
+                t_empty.untyped_storage().data_ptr(), empty_slice.data_ptr()
+            )
+            self.assertEqual(t[0].item(), payload[page_size])
+            self.assertEqual(t[-1].item(), payload[3 * page_size - 1])
+
 
 instantiate_device_type_tests(TestTensorCreation, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestTensorCreationCpuOnly, globals(), only_for="cpu")

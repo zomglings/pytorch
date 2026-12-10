@@ -103,7 +103,11 @@ std::vector<int64_t> compute_sizes(PyObject* seq, ScalarType scalar_type) {
         "too many dimensions '",
         Py_TYPE(seq)->tp_name,
         "'");
-    if (length == 0)
+    // A Storage is always one-dimensional; skip PySequence_GetItem(seq, 0) so
+    // we do not read element 0 while holding the Python Global Interpreter Lock
+    // (GIL), which would load uncached memory-mapped file pages or synchronize
+    // device memory.
+    if (length == 0 || is_storage)
       break;
     PyObject* new_obj = PySequence_GetItem(seq, 0);
     // This line uses seq so we must NOT override obj before this line
@@ -164,6 +168,17 @@ ScalarType infer_scalar_type(PyObject* obj) {
   if (THPVariable_Check(obj)) {
     const auto& var = THPVariable_Unpack(obj);
     return var.scalar_type();
+  }
+  if (isStorage(obj)) {
+    // Infer the scalar type from storage metadata instead of indexing every
+    // element while holding the Python Global Interpreter Lock (GIL).
+    auto [storage, storage_scalar_type, is_typed_storage] =
+        createStorageGetType(obj);
+    if (is_typed_storage) {
+      return storage_scalar_type;
+    }
+    return storage.nbytes() == 0 ? torch::tensors::get_default_scalar_type()
+                                 : ScalarType::Long;
   }
   TORCH_CHECK_TYPE(
       !THPUtils_checkString(obj),
