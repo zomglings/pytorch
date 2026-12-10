@@ -4,6 +4,7 @@
 import torch
 import numpy as np
 
+import os
 import sys
 import math
 import warnings
@@ -39,6 +40,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_TORCHDYNAMO,
     xfailIfTorchDynamo,
     skipIfTorchDynamo,
+    TemporaryFileName,
 )
 from torch.testing._internal.common_device_type import (
     expectedFailureMeta, instantiate_device_type_tests, deviceCountAtLeast,
@@ -5124,74 +5126,78 @@ class TestAsArrayCpuOnly(_TestAsArrayBase):
         self.assertEqual(t_meta_inferred.dtype, torch.int64)
         self.assertEqual(t_meta_inferred.shape, (2,))
 
-    @unittest.skipIf(IS_WINDOWS, "NamedTemporaryFile on windows")
     @skipIfTorchDynamo("UntypedStorage.from_file and ctypes mincore are not traceable by dynamo")
     def test_asarray_mmap_storage_slice_no_fault(self, device):
         import ctypes
         import mmap
-        import os
 
         page_size = mmap.PAGESIZE
         file_size = 4 * page_size
         payload = bytes(i % 251 for i in range(file_size))
+        check_mincore = sys.platform.startswith("linux") and hasattr(
+            os, "posix_fadvise"
+        )
 
-        with tempfile.NamedTemporaryFile() as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
+        with TemporaryFileName() as fname:
+            with open(fname, "wb") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+                if check_mincore:
+                    os.posix_fadvise(f.fileno(), 0, file_size, os.POSIX_FADV_DONTNEED)
 
-            check_mincore = sys.platform.startswith("linux") and hasattr(
-                os, "posix_fadvise"
-            )
-            if check_mincore:
-                os.posix_fadvise(f.fileno(), 0, file_size, os.POSIX_FADV_DONTNEED)
-
-            storage = torch.UntypedStorage.from_file(
-                f.name, shared=False, nbytes=file_size
-            )
-            storage_slice = storage[page_size : 3 * page_size]
-            empty_slice = storage[page_size:page_size]
-
-            libc = None
-            was_cold = False
-            if check_mincore:
-                libc = ctypes.CDLL(None)
-                libc.mincore.argtypes = [
-                    ctypes.c_void_p,
-                    ctypes.c_size_t,
-                    ctypes.POINTER(ctypes.c_ubyte),
-                ]
-                libc.mincore.restype = ctypes.c_int
-                vec_before = (ctypes.c_ubyte * 1)()
-                self.assertEqual(
-                    libc.mincore(storage_slice.data_ptr(), page_size, vec_before), 0
+            storage = storage_slice = empty_slice = None
+            t = t_inferred = t_empty = None
+            try:
+                storage = torch.UntypedStorage.from_file(
+                    fname, shared=False, nbytes=file_size
                 )
-                was_cold = (vec_before[0] & 1) == 0
+                storage_slice = storage[page_size : 3 * page_size]
+                empty_slice = storage[page_size:page_size]
 
-            t = torch.asarray(storage_slice, dtype=torch.uint8, device=device)
-            t_inferred = torch.asarray(storage_slice, device=device)
-            t_empty = torch.asarray(empty_slice, dtype=torch.uint8, device=device)
+                libc = None
+                was_cold = False
+                if check_mincore:
+                    libc = ctypes.CDLL(None)
+                    libc.mincore.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_size_t,
+                        ctypes.POINTER(ctypes.c_ubyte),
+                    ]
+                    libc.mincore.restype = ctypes.c_int
+                    vec_before = (ctypes.c_ubyte * 1)()
+                    self.assertEqual(
+                        libc.mincore(storage_slice.data_ptr(), page_size, vec_before), 0
+                    )
+                    was_cold = (vec_before[0] & 1) == 0
 
-            if was_cold:
-                vec_after = (ctypes.c_ubyte * 1)()
+                t = torch.asarray(storage_slice, dtype=torch.uint8, device=device)
+                t_inferred = torch.asarray(storage_slice, device=device)
+                t_empty = torch.asarray(empty_slice, dtype=torch.uint8, device=device)
+
+                if was_cold:
+                    vec_after = (ctypes.c_ubyte * 1)()
+                    self.assertEqual(
+                        libc.mincore(storage_slice.data_ptr(), page_size, vec_after), 0
+                    )
+                    self.assertEqual(vec_after[0] & 1, 0)
+
+                self.assertEqual(t.dtype, torch.uint8)
+                self.assertEqual(t.shape, (2 * page_size,))
+                self.assertEqual(t.data_ptr(), storage_slice.data_ptr())
+                self.assertEqual(t_inferred.dtype, torch.int64)
+                self.assertEqual(t_inferred.shape, ((2 * page_size) // 8,))
+                self.assertEqual(t_inferred.data_ptr(), storage_slice.data_ptr())
+                self.assertEqual(t_empty.dtype, torch.uint8)
+                self.assertEqual(t_empty.shape, (0,))
                 self.assertEqual(
-                    libc.mincore(storage_slice.data_ptr(), page_size, vec_after), 0
+                    t_empty.untyped_storage().data_ptr(), empty_slice.data_ptr()
                 )
-                self.assertEqual(vec_after[0] & 1, 0)
-
-            self.assertEqual(t.dtype, torch.uint8)
-            self.assertEqual(t.shape, (2 * page_size,))
-            self.assertEqual(t.data_ptr(), storage_slice.data_ptr())
-            self.assertEqual(t_inferred.dtype, torch.int64)
-            self.assertEqual(t_inferred.shape, ((2 * page_size) // 8,))
-            self.assertEqual(t_inferred.data_ptr(), storage_slice.data_ptr())
-            self.assertEqual(t_empty.dtype, torch.uint8)
-            self.assertEqual(t_empty.shape, (0,))
-            self.assertEqual(
-                t_empty.untyped_storage().data_ptr(), empty_slice.data_ptr()
-            )
-            self.assertEqual(t[0].item(), payload[page_size])
-            self.assertEqual(t[-1].item(), payload[3 * page_size - 1])
+                self.assertEqual(t[0].item(), payload[page_size])
+                self.assertEqual(t[-1].item(), payload[3 * page_size - 1])
+            finally:
+                # Release mapped storages before TemporaryFileName unlinks the file on Windows.
+                del t, t_inferred, t_empty, storage_slice, empty_slice, storage
 
 
 instantiate_device_type_tests(TestTensorCreation, globals(), allow_xpu=True)
